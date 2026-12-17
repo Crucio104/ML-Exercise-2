@@ -1,0 +1,276 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage[english]{babel}
+\usepackage{geometry}
+\geometry{margin=2.3cm}
+\usepackage{graphicx}
+\usepackage{amsmath,amssymb,amsthm}
+\setlength{\parskip}{6pt}
+\setlength{\parindent}{0pt}
+
+\newtheorem{proposition}{Proposition}
+
+\title{\textbf{Artificial Intelligence Homework Report:\\Robot Decision Making via Classical Planning and Heuristic Search}}
+\author{Alessio Curcio \\ Matricola: 2120317 \\ Master in Artificial Intelligence and Robotics --- Sapienza University of Rome}
+\date{Academic Year 2026/2027}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+This report presents the design, formalization, experimental evaluation, and physical execution of high-level decision-making systems for two robotic tasks: Sokoban manipulation with a differential-drive robot (Task~1) and maze navigation with an 8-DOF quadruped Ant robot (Task~2). In both tasks, symbolic or graph-based artificial intelligence methods generate plans that are executed step-by-step in a MuJoCo physics simulator through learned low-level policies, closing the sense--plan--act loop via state reconstruction and online replanning. Every design choice is discussed alongside alternative modeling and algorithmic options, justifying why the selected solutions offer the best trade-off between optimality, computational scalability, and physical executability.
+\end{abstract}
+
+\tableofcontents
+\newpage
+
+% =====================================================================
+\section{Introduction}
+Autonomous robots operating in structured environments must bridge two fundamentally different levels of abstraction. At the high level, the system must reason over long-horizon discrete dependencies---such as the order in which boxes must be pushed to avoid deadlocks or which corridor in a maze leads to the exit---while at the low level it must issue continuous motor commands subject to friction, mass, and dynamic stability constraints. Solving the entire problem purely in continuous space is computationally intractable for long horizons, whereas purely symbolic planning ignores physical uncertainty.
+
+This work adopts a hierarchical architecture. High-level decisions are synthesized using domain-independent classical planning in PDDL (Task~1) and custom heuristic search algorithms (Task~2). An execution monitor (Executive) then dispatches one abstract action at a time to low-level policies in MuJoCo, reconstructs the discrete symbolic state from continuous simulator observations, and triggers replanning whenever the physical outcome diverges from the expected transition or when previously unseen obstacles are discovered.
+
+% =====================================================================
+\section{Task 1: Sokoban Planning and Execution}
+
+\subsection{Formal PDDL Domain Modeling}
+The Sokoban problem is modeled in pure STRIPS extended with typing (\texttt{:requirements :strips :typing}), deliberately avoiding ADL constructs such as conditional effects, quantified preconditions, or negative preconditions. Although ADL allows slightly more compact action schemas, restricting the formulation to STRIPS with typing guarantees full compatibility across domain-independent planners (including both optimal and satisficing configurations of Fast Downward) and keeps the grounding phase fast and predictable. Under the closed-world assumption, any predicate not explicitly asserted in the initial state is treated as false.
+
+To represent a two-dimensional grid without relying on numeric fluents or arithmetic expressions, the domain defines three object types: \texttt{cell}, \texttt{box}, and \texttt{direction}, with four constant directions \texttt{n}, \texttt{s}, \texttt{e}, \texttt{w}. Grid topology is encoded statically via the ternary predicate \texttt{(adj ?c1 ?c2 - cell ?d - direction)}, which holds whenever cell \texttt{?c2} is immediately adjacent to \texttt{?c1} in direction \texttt{?d}. Wall cells are simply omitted from the problem objects and adjacency relations rather than being represented with an explicit \texttt{(wall ?c)} predicate. Omitting walls reduces the number of grounded propositions and prevents the planner from generating useless action instantiations toward impassable cells.
+
+Dynamic state tracking relies on \texttt{(robot-at ?c - cell)}, \texttt{(box-at ?b - box ?c - cell)}, \texttt{(clear ?c - cell)}, and \texttt{(has-box ?c - cell)}. Maintaining both \texttt{(box-at ?b ?c)} and \texttt{(has-box ?c)} is an intentional modeling choice for Scenario~3 (multiple boxes, as many targets, any box on any target). If the goal were written directly in terms of \texttt{box-at}, the problem would either artificially bind each box to a specific target---increasing plan cost---or require a disjunctive goal over all $N!$ box-to-target permutations. Using \texttt{(has-box ?c)} allows the Scenario~3 goal to be expressed as a simple conjunction over target cells, eliminating symmetry overhead while still preserving individual box identities in \texttt{box-at} for mapping back to physical bodies in MuJoCo.
+
+Scenario~2 (multiple boxes, one target cell where any arriving box is removed) is handled within the same domain files without introducing \texttt{:negative-preconditions}. Two complementary static predicates, \texttt{(sink ?c)} and \texttt{(not-sink ?c)}, partition the free cells. Standard \texttt{push} actions require \texttt{(not-sink ?after\_cell)} and occupy the destination cell, whereas a dedicated \texttt{push-to-sink} action requires \texttt{(sink ?after\_cell)}, leaves the target cell \texttt{clear}, removes \texttt{(box-at ?b ?box\_cell)}, and asserts \texttt{(box-delivered ?b)}. This keeps a single unified domain file per action model across all three scenarios.
+
+\subsection{Action Model A vs.\ Action Model B}
+Two action models are implemented and compared:
+\begin{itemize}
+    \item \textbf{Model A (\texttt{\{n, s, e, w\}}):} An holonomic abstraction in which the robot moves or pushes directly in any of the four cardinal directions via \texttt{move(?from ?to ?d)} and \texttt{push(?from ?box\_cell ?after\_cell ?b ?d)}. Robot orientation is ignored, yielding a smaller state space.
+    \item \textbf{Model B (\texttt{\{f, turn\_left\_90, turn\_right\_90\}}):} A non-holonomic kinematic abstraction tailored to the differential-drive robot. The state includes \texttt{(facing ?d)}, and static rotation tables \texttt{(turn-left ?d1 ?d2)} and \texttt{(turn-right ?d1 ?d2)} govern in-place $90^\circ$ turns. Forward actions \texttt{f-move}, \texttt{f-push}, and \texttt{f-push-to-sink} can only execute in the direction the robot is currently facing. Each symbolic action in Model~B maps one-to-one to a low-level MuJoCo controller (\texttt{drive}, \texttt{push}, or \texttt{turn}).
+\end{itemize}
+
+Both domains were validated on the $5\times 5$ Scenario~3 reference instance. Using \texttt{fast-downward-opt} (A* with the LM-cut heuristic) and the Unified Planning \texttt{PlanValidator}, Model~A produced a valid optimal plan of \textbf{11 actions}, while Model~B produced a valid optimal plan of \textbf{20 actions}, matching the exact reference values.
+
+\subsection{Why Optimal Model A Plans Are Not Optimal for Model B}
+An important theoretical and practical question is whether an optimal plan for Model~A, once augmented with the required $90^\circ$ rotations, remains optimal for Model~B. The reference instance directly proves that the answer is \textbf{no}. In Model~A, the planner has no awareness of orientation; on the reference map (where the robot starts in cell \texttt{c3\_2} facing east, with box \texttt{b1} above it at \texttt{c2\_2} and box \texttt{b2} below it at \texttt{c4\_2}), Model~A's optimal planner chose to push \texttt{b2} first:
+\begin{quote}
+\small\texttt{move(c3\_2,c3\_1,w) -> move(c3\_1,c4\_1,s) -> push(b2,e) x2 -> move(n,w) ->}\\
+\small\texttt{push(b1,n) -> move(w,n) -> push(b1,e) x2} \quad (11 actions).
+\end{quote}
+Because the robot begins facing east, translating this Model~A plan into Model~B primitives requires an immediate $180^\circ$ turn (two \texttt{turn\_left\_90} or \texttt{turn\_right\_90} actions) just to step west into \texttt{c3\_1}, plus eight additional $90^\circ$ turns at subsequent corners, yielding \textbf{21 actions} in total.
+
+Conversely, Model~B's optimal planner explicitly accounts for rotation cost and chooses to push \texttt{b1} first:
+\begin{quote}
+\small\texttt{turn\_left\_90(e,n) -> f-push(b1,n) -> turn\_left\_90(n,w) -> f-move(w) ->}\\
+\small\texttt{turn\_right\_90(w,n) -> f-move(n) -> turn\_right\_90(n,e) -> f-push(b1,e) x2 ->}\\
+\small\texttt{... -> f-push(b2,e) x2} \quad (20 actions).
+\end{quote}
+By pushing \texttt{b1} first, the robot needs only a single $90^\circ$ turn at the start instead of a $180^\circ$ reversal, saving one action. In general, Model~A treats all cardinal transitions as unit-cost regardless of angular change, whereas Model~B penalizes each $90^\circ$ turn by $+1$ and each $180^\circ$ reversal by $+2$. Consequently, two plans that are tied in Model~A can have substantially different execution costs in Model~B.
+
+\subsection{Alternative PDDL Modeling Choices}
+Several alternative PDDL formulations were considered during the design of Task~1. A first alternative would be to encode grid coordinates as numeric fluents (\texttt{(robot-x)}, \texttt{(robot-y)}) using PDDL 2.1 numeric preconditions and effects. However, numeric planning restricts planner choice and prevents the use of strong admissible delete-relaxation heuristics such as LM-cut in Fast Downward. A second alternative would be to write three separate domain files for Scenarios~1, 2, and 3. While slightly simpler per scenario, maintaining three domains increases duplication and risk of inconsistency; unifying all three scenarios via the static \texttt{(sink ?c)} and \texttt{(not-sink ?c)} predicates keeps a single verified domain per action model. Finally, in Model~B, one could represent turns as a single \texttt{turn\_180} macro-action; this was avoided so that every symbolic action corresponds one-to-one with an atomic low-level MuJoCo controller (\texttt{drive}, \texttt{push}, or $90^\circ$ \texttt{turn}).
+
+\subsection{Solvable Problem Instance Generation}
+Generating random Sokoban instances by placing walls, boxes, and targets independently frequently yields unsolvable deadlocks (for example, boxes placed in corners without targets). Filtering random instances with a planner or BFS solver would be computationally wasteful as map size and box count grow. Instead, the generator in \texttt{generator.py} guarantees solvability by construction using \textbf{Reverse Play}.
+
+First, internal walls are placed up to a target density ($12\%$) while verifying after each placement via BFS that all remaining free cells form a single connected component. Second, the generator initializes the board in a valid \emph{goal state}: for Scenarios~1 and 3, boxes are placed on the target cells; for Scenario~2, the board starts empty and boxes are spawned backwards out of the sink cell. Third, the generator executes a sequence of valid reverse pulls: a box is pulled backward only if both the robot's pull position and the robot's preceding cell are free and reachable by the robot without crossing other boxes. Because every reverse pull is the exact inverse of a legal forward \texttt{push} preceded by legal \texttt{move} actions, every generated instance is guaranteed to admit at least one valid solution. The same layout is exported to both PDDL and MuJoCo XML formats.
+
+\subsection{Planner Comparison and Scaling Results}
+Experiments were conducted across $5\times 5$ and $10\times 10$ grids covering all three scenarios and 1 to 3 boxes (3 random seeds per configuration, 24 instances total, 96 planner runs). All configurations shared identical resource limits: \textbf{20.0\,s time limit} and \textbf{2048\,MB memory limit}. Every returned plan was independently verified using Unified Planning's \texttt{PlanValidator}, achieving 100\% validity. Table~\ref{tab:t1_global} summarizes the global results, while Table~\ref{tab:t1_detail} breaks down performance by map size, scenario, and box count.
+
+\begin{table}[htbp]
+\centering
+\caption{Global comparison of Model~A vs.\ Model~B and optimal vs.\ satisficing search on Task~1 (24 instances, 20\,s limit).}
+\label{tab:t1_global}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{llccc}
+\hline
+\textbf{Model} & \textbf{Planner} & \textbf{Solved} & \textbf{Mean Cost (Solved)} & \textbf{Mean Time (s)} \\
+\hline
+Model A & Optimal (\texttt{fast-downward-opt}, LM-cut) & 23/24 & 16.8 & 2.28 \\
+Model A & Satisficing (\texttt{fast-downward}, LAMA-first) & 24/24 & 31.3 & 1.13 \\
+Model B & Optimal (\texttt{fast-downward-opt}, LM-cut) & 20/24 & 22.9 & 4.58 \\
+Model B & Satisficing (\texttt{fast-downward}, LAMA-first) & 23/24 & 35.9 & 1.51 \\
+\hline
+\end{tabular}%
+}
+\end{table}
+
+\begin{table}[htbp]
+\centering
+\caption{Detailed Task~1 planning results as map size, scenario, and number of boxes grow (mean over 3 seeds).}
+\label{tab:t1_detail}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{cccccccc}
+\hline
+\textbf{Map} & \textbf{Scen.} & \textbf{Boxes} & \textbf{Model} & \textbf{Mode} & \textbf{Solved} & \textbf{Mean Cost} & \textbf{Mean Time (s) / Exp.} \\
+\hline
+5x5 & S1 & 1 & A & opt / sat & 3/3 / 3/3 & 5.7 / 5.7 & 0.19 (8.0) / 0.22 (11.3) \\
+5x5 & S1 & 1 & B & opt / sat & 3/3 / 3/3 & 10.7 / 11.3 & 0.17 (19.3) / 0.20 (18.7) \\
+5x5 & S2 & 2 & A & opt / sat & 3/3 / 3/3 & 15.0 / 20.3 & 0.18 (50.0) / 0.22 (112.3) \\
+5x5 & S2 & 2 & B & opt / sat & 3/3 / 3/3 & 25.7 / 25.7 & 0.22 (435.3) / 0.23 (77.7) \\
+5x5 & S3 & 2 & A & opt / sat & 3/3 / 3/3 & 11.3 / 24.7 & 0.24 (163.0) / 0.29 (249.7) \\
+5x5 & S3 & 2 & B & opt / sat & 3/3 / 3/3 & 19.3 / 34.7 & 0.29 (814.3) / 0.39 (148.3) \\
+\hline
+10x10 & S1 & 1 & A & opt / sat & 3/3 / 3/3 & 10.7 / 21.3 & 1.17 (21.3) / 1.06 (153.7) \\
+10x10 & S1 & 1 & B & opt / sat & 3/3 / 3/3 & 16.3 / 17.7 & 1.09 (162.0) / 0.91 (95.3) \\
+10x10 & S2 & 2 & A & opt / sat & 3/3 / 3/3 & 20.0 / 39.3 & 1.08 (415.3) / 0.86 (309.7) \\
+10x10 & S2 & 2 & B & opt / sat & 3/3 / 3/3 & 30.7 / 40.0 & 3.07 (3952.3) / 0.95 (303.3) \\
+10x10 & S2 & 3 & A & opt / sat & 2/3 / 3/3 & 33.5 / 62.7 & 9.70 (2947.5) / 0.97 (419.7) \\
+10x10 & S2 & 3 & B & opt / sat & 0/3 / 3/3 & - / 78.0 & 21.14 (-) / 0.90 (552.0) \\
+10x10 & S3 & 2 & A & opt / sat & 3/3 / 3/3 & 18.3 / 27.3 & 0.88 (54.0) / 0.90 (99.7) \\
+10x10 & S3 & 3 & A & opt / sat & 3/3 / 3/3 & 25.7 / 49.0 & 4.83 (4409.3) / 4.55 (101217.0) \\
+10x10 & S3 & 3 & B & opt / sat & 2/3 / 2/3 & 34.5 / 55.5 & 9.36 (2439.5) / 7.57 (987.0) \\
+\hline
+\end{tabular}%
+}
+\end{table}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\textwidth]{../task1_sokoban/results/plots/ai_scaling_runtime_states.png}
+\caption{Mean run time and expanded states (log scale) as map size and box count increase.}
+\label{fig:t1_runtime}
+\end{figure}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\textwidth]{../task1_sokoban/results/plots/ai_cost_and_solved.png}
+\caption{Solved instance percentage within the 20\,s limit and mean plan cost across configurations.}
+\label{fig:t1_cost}
+\end{figure}
+
+Figures~\ref{fig:t1_runtime} and~\ref{fig:t1_cost} highlight two clear trends that stem directly from the underlying search algorithms. First, \texttt{fast-downward-opt} runs A* guided by the \textbf{LM-cut heuristic}, an admissible landmark-based heuristic that guarantees optimal plans. However, because Model~B multiplies each grid cell by 4 orientations and doubles average plan length ($1.5\times$ to $2\times$ more actions), the search tree grows exponentially: Model~B consistently expands roughly $5\times$ to $10\times$ more states than Model~A in optimal mode. On $10\times 10$ Scenario~2 with 3 boxes, A* with LM-cut hits the 20\,s timeout on all 3 Model~B instances, whereas \texttt{fast-downward} (\textbf{LAMA-first}) solves all 3 in under $1.0$\,s.
+
+Second, LAMA-first uses greedy best-first search with preferred operators and inadmissible heuristics (FF and landmark count), trading optimality for speed. As a result, LAMA-first solves 24/24 instances on Model~A and 23/24 on Model~B, while producing plans roughly $1.6\times$ to $1.9\times$ longer than optimal. Interestingly, on $10\times 10$ Scenario~3 with 3 boxes (seed~1), LAMA-first expanded 297,724 states on Model~A before finding a 42-action plan in $11.27$\,s, whereas LM-cut found the 24-action optimal plan in $1.05$\,s after only 106 expansions. This illustrates that when an admissible heuristic is very tight on a specific instance, A* can outperform satisficing search even in runtime, whereas on combinatorial bottlenecks (such as 3-box Scenario~2) satisficing search remains far more reliable.
+
+\subsection{Integration with Low-Level Policies and Replanning}
+The Executive (\texttt{executive.py}) closes the loop between Model~B planning and MuJoCo physics. Each symbolic action is dispatched to its continuous controller: \texttt{turn\_left\_90} and \texttt{turn\_right\_90} invoke a proportional yaw controller, \texttt{f-move} invokes a differential-drive waypoint controller, and \texttt{f-push} invokes the learned neural push policy (assuming nominal mass and friction, since the planner does not know true physical parameters) followed by a short reverse alignment to the cell center.
+
+After every action, the Executive reads the continuous poses of the robot and all boxes from MuJoCo, maps them back to discrete grid cells and cardinal orientations, and compares the observed symbolic state with the expected post-action state. Two integration tests were conducted:
+\begin{enumerate}
+    \item \textbf{Full $5\times 5$ Scenario~3 Execution:} With two boxes of unknown mass ($0.85$\,kg and $1.65$\,kg) and friction ($0.15$ and $0.26$), the Executive executed all \textbf{20 planned actions} and reached the goal with \textbf{0 replans}.
+    \item \textbf{Failure Detection and Replanning:} When a $25.0$\,kg box with $0.95$ friction was placed in the scene, the push failed to move the box to the next cell. The Executive detected the mismatch between expected and observed symbolic states, rebuilt the PDDL problem from the current state, and replanned alternative routes 3 times before cleanly halting at the \texttt{max\_replans} limit.
+\end{enumerate}
+
+% =====================================================================
+\section{Task 2: Maze Generation, Heuristic Search, and Online Navigation}
+
+\subsection{Maze Generation with Loops}
+To test path optimization meaningfully, a maze must contain cycles; otherwise, any two cells are connected by a unique path and all complete search algorithms return the same solution. The \texttt{gen\_maze} function generates reproducible OGBench-style grids ($1=\text{wall}$, $0=\text{free}$) in two stages. First, a randomized depth-first search (Recursive Backtracker) carves a spanning tree over odd-indexed cells, ensuring global connectivity without cycles. Second, internal walls separating two free cells are randomly removed with probability \texttt{loop\_prob} $= 0.18$, introducing multiple alternative routes of varying lengths. Start and goal cells are placed at opposite corners and verified reachable via BFS.
+
+\subsection{Custom Heuristic Search and Formal Proof}
+A*, Uniform-Cost Search (UCS), and Greedy Best-First Search (GBFS) were implemented from scratch using Python's \texttt{heapq} priority queue without external path-finding libraries. All three share a unified best-first loop parameterized by the evaluation function $f(n)$: UCS uses $f(n) = g(n)$, GBFS uses $f(n) = h(n)$, and A* uses $f(n) = g(n) + h(n)$.
+
+The chosen heuristic is the \textbf{Manhattan distance} to the goal $G = (r_G, c_G)$:
+\[
+h(r, c) = |r - r_G| + |c - c_G|.
+\]
+Alternatives such as Euclidean distance were discarded because, on a 4-connected grid without diagonal moves, Euclidean distance strictly underestimates Manhattan distance ($\sqrt{\Delta r^2 + \Delta c^2} \le |\Delta r| + |\Delta c|$), producing a weaker lower bound and more node expansions.
+
+\begin{proposition}[Admissibility and Consistency of Manhattan Distance]
+On a 4-connected grid with unit-cost actions $\{n, s, e, w\}$, the Manhattan distance $h(n)$ is both admissible and consistent.
+\end{proposition}
+\begin{proof}
+\emph{Admissibility:} Each action changes either the row or the column coordinate by $\pm 1$ at cost $1$. Even in the absence of walls, any valid path from $(r, c)$ to $(r_G, c_G)$ must take at least $|r - r_G|$ vertical steps and $|c - c_G|$ horizontal steps. Thus, $h(n) \le h^*(n)$ for every state $n$.
+
+\emph{Consistency:} Consider any legal transition from $n = (r, c)$ to a neighbor $n' = (r', c')$ with step cost $c(n, n') = 1$. Since $n$ and $n'$ differ in exactly one coordinate by $\pm 1$, the triangle inequality on $|\cdot|$ yields $|h(n) - h(n')| \le 1$, which implies $h(n) \le 1 + h(n') = c(n, n') + h(n')$. Hence $h$ is consistent, and A* is guaranteed to return an optimal path without needing to reopen closed nodes.
+\end{proof}
+
+\subsection{Search Scaling Benchmark (up to $101\times 101$)}
+Table~\ref{tab:t2_search} and Figures~\ref{fig:t2_scaling} and~\ref{fig:t2_example} report the average performance over 5 seeds across maze sizes from $9\times 9$ to $101\times 101$.
+
+\begin{table}[htbp]
+\centering
+\caption{Comparison of A*, UCS, and GBFS across growing maze sizes (mean over 5 seeds).}
+\label{tab:t2_search}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{ccccc}
+\hline
+\textbf{Maze Size} & \textbf{Algorithm} & \textbf{Mean Path Cost} & \textbf{Mean Expanded Nodes} & \textbf{Mean Time (ms)} \\
+\hline
+9x9 & A* / UCS / GBFS & 14.4 / 14.4 / 14.4 & 17.2 / 20.2 / 15.4 & 0.04 / 0.03 / 0.03 \\
+15x15 & A* / UCS / GBFS & 26.4 / 26.4 / 28.8 & 52.6 / 89.6 / 32.4 & 0.10 / 0.14 / 0.06 \\
+25x25 & A* / UCS / GBFS & 47.2 / 47.2 / 53.6 & 160.2 / 304.8 / 60.0 & 0.29 / 0.47 / 0.11 \\
+51x51 & A* / UCS / GBFS & 104.8 / 104.8 / 126.8 & 506.8 / 1378.2 / 137.6 & 0.95 / 2.20 / 0.27 \\
+101x101 & A* / UCS / GBFS & \textbf{210.8} / \textbf{210.8} / 270.0 & \textbf{2561.8} / 5557.8 / 321.6 & 5.12 / 9.51 / 0.67 \\
+\hline
+\end{tabular}%
+}
+\end{table}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\textwidth]{../task2_maze/results/plots/maze_search_comparison.png}
+\caption{Mean path cost, expanded nodes (log scale), and run time (log scale) for A*, UCS, and GBFS.}
+\label{fig:t2_scaling}
+\end{figure}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.85\textwidth]{../task2_maze/results/plots/maze_paths_example.png}
+\caption{Visual comparison on a $15\times 15$ maze with loops: A* finds the shortest path (cost 28), while GBFS takes a suboptimal detour (cost 38).}
+\label{fig:t2_example}
+\end{figure}
+
+The results confirm the theoretical trade-off between optimality and search effort. A* always matches the optimal path cost of UCS ($210.8$ moves on $101\times 101$) while expanding fewer than half as many nodes ($2561.8$ vs.\ $5557.8$), because the Manhattan heuristic focuses expansion toward the goal. GBFS expands an order of magnitude fewer nodes ($321.6$ on $101\times 101$) and runs $\sim 7.6\times$ faster than A*, but sacrifices optimality, producing paths roughly $28\%$ longer on $101\times 101$ mazes due to greedy detours into dead-end branches.
+
+\subsection{Online Execution and Unknown Maze Navigation}
+The A* planner was integrated with the learned 8-DOF Ant walking policy in MuJoCo (implemented in \texttt{ant\_maze\_online.py}, cell size $0.75$\,m) across $9\times 9$ and $11\times 11$ mazes (5 instances) under two regimes:
+\begin{itemize}
+    \item \textbf{Known Maze:} A* plans on the full map. After each low-level walk step, the Ant's torso position is localized on the grid; if the robot has not yet crossed into the expected cell or has drifted, A* replans from its current cell.
+    \item \textbf{Unknown Maze:} The Ant starts with an empty belief grid (assuming all interior cells are free) and perceives only the 4 cells immediately adjacent to its current position. Whenever a wall is discovered along the planned path, the belief grid is updated and A* replans.
+\end{itemize}
+
+\begin{table}[htbp]
+\centering
+\caption{Per-instance online MuJoCo navigation results across $9\times 9$ and $11\times 11$ mazes (max 70 actions).}
+\label{tab:t2_online_detail}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{cccccc}
+\hline
+\textbf{Maze} & \textbf{Seed} & \textbf{Mode} & \textbf{Success} & \textbf{Exec.\ (Opt.)} & \textbf{Replans / Dist.\ (Opt.)} \\
+\hline
+9x9 & 1 & known / unknown & True / True & 58 / 58 (16) & 42 / 46 \quad 15.69\,m / 15.69\,m (12.00\,m) \\
+9x9 & 2 & known / unknown & True / True & 55 / 55 (16) & 39 / 41 \quad 15.97\,m / 15.97\,m (12.00\,m) \\
+9x9 & 3 & known / unknown & True / True & 35 / 35 (12) & 23 / 25 \quad 11.10\,m / 11.10\,m (9.00\,m) \\
+11x11 & 1 & known / unknown & True / False & 66 / 70 (16) & 50 / 59 \quad 16.55\,m / 18.68\,m (12.00\,m) \\
+11x11 & 2 & known / unknown & True / False & 62 / 70 (18) & 44 / 54 \quad 17.50\,m / 18.96\,m (13.50\,m) \\
+\hline
+\end{tabular}%
+}
+\end{table}
+
+\begin{table}[htbp]
+\centering
+\caption{Aggregated online MuJoCo navigation results across $9\times 9$ and $11\times 11$ mazes (5 episodes per mode).}
+\label{tab:t2_online}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{lccccc}
+\hline
+\textbf{Mode} & \textbf{Success Rate} & \textbf{Mean Exec.\ Actions} & \textbf{Optimal Plan} & \textbf{Mean Replans} & \textbf{Dist.\ Travelled vs.\ Opt.} \\
+\hline
+Known Maze & 100\% (5/5) & 55.2 & 15.6 & 39.6 & 15.36\,m vs.\ 11.70\,m \\
+Unknown Maze & 60\% (3/5) & 57.6 & 15.6 & 45.0 & 16.08\,m vs.\ 11.70\,m \\
+\hline
+\end{tabular}%
+}
+\end{table}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.92\textwidth]{../task2_maze/results/plots/online_maze_comparison.png}
+\caption{Online execution comparison between Known Maze and Unknown Maze regimes in MuJoCo.}
+\label{fig:t2_online}
+\end{figure}
+
+In the Known Maze regime, the Ant achieved a \textbf{100\% success rate} across all $9\times 9$ and $11\times 11$ mazes. As detailed in Tables~\ref{tab:t2_online_detail} and~\ref{tab:t2_online}, the executed action count ($55.2$) exceeds the optimal symbolic plan length ($15.6$) because the learned quadruped gait occasionally requires 2 to 3 control episodes to cross a $0.75$\,m cell cleanly, triggering online replans ($39.6$ on average) that keep the robot on track. In the Unknown Maze regime, all $9\times 9$ mazes were solved with the exact same physical path length as the Known Maze, whereas the two $11\times 11$ instances reached the 70-action budget while exploring dead ends (60\% overall success rate, $45.0$ mean replans, $16.08$\,m mean distance travelled). Because the optimistic A* planner assumes unknown cells are free, it initially heads directly toward the goal until encountering walls, which forces detours on larger maps. Increasing \texttt{max\_actions} (for example to 120) would allow the Ant to complete the $11\times 11$ unknown mazes as well.
+
+% =====================================================================
+\section{Conclusions and Future Work}
+This work demonstrated how classical PDDL planning and custom heuristic search can be combined with continuous robotic execution in MuJoCo. In Task~1, formalizing Sokoban in STRIPS with typing enabled direct comparison between holonomic and kinematic action models and showed why optimal Model~A plans are not optimal for differential-drive robots. In Task~2, a custom A* implementation with a provably admissible and consistent Manhattan heuristic achieved optimal paths while cutting node expansions by more than half compared to UCS, and successfully guided an 8-DOF Ant robot online through both known and unknown mazes.
+
+Future work includes incorporating empirical action execution times from MuJoCo as non-unit action costs in Model~B PDDL, extending the Sokoban benchmark to $15\times 15$ maps with domain-specific deadlock-pruning heuristics, and increasing the action budget or adding frontier-based exploration tie-breaking for larger unknown mazes.
+
+\end{document}

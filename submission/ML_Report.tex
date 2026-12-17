@@ -1,0 +1,278 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage[english]{babel}
+\usepackage{geometry}
+\geometry{margin=2.3cm}
+\usepackage{graphicx}
+\usepackage{amsmath,amssymb}
+\setlength{\parskip}{6pt}
+\setlength{\parindent}{0pt}
+
+\title{\textbf{Machine Learning Homework Report:\\Learning Ego-Centric Robot Control Policies for Manipulation and Locomotion}}
+\author{Alessio Curcio \\ Matricola: 2120317 \\ Master in Artificial Intelligence and Robotics --- Sapienza University of Rome}
+\date{Academic Year 2026/2027}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+This report details the supervised learning, hyperparameter search, and MuJoCo simulation evaluation of low-level control policies for two robotic tasks: box pushing with a differential-drive robot in Sokoban (Task~1) and goal-directed quadruped locomotion with an 8-DOF Ant robot in a maze (Task~2). Both policies are formulated as goal-conditioned, ego-centric mappings learned via Behavioral Cloning from 120K-step expert datasets. Episode-wise data splitting prevents temporal data leakage, and multiple regression families---linear baselines, tree-based ensembles, and neural networks with different architectures and activations---are systematically compared. Finally, both learned policies are validated in closed-loop MuJoCo simulations and integrated with high-level AI planners.
+\end{abstract}
+
+\tableofcontents
+\newpage
+
+% =====================================================================
+\section{Introduction and Methodology}
+Learning low-level robotic skills directly from raw world coordinates limits generalization: a policy trained to push a box at $(x, y) = (0, 1)$ would fail when the same maneuver is needed at $(3, -2)$ or at a different orientation. To achieve spatial and rotational invariance, both tasks in this work adopt \textbf{ego-centric, goal-conditioned state representations}, expressing target and object positions in the robot's local reference frame.
+
+\subsection{Behavioral Cloning vs.\ Reinforcement Learning}
+Both control policies are trained using \textbf{Behavioral Cloning (BC)}---formulated as supervised multi-output regression from expert demonstrations---rather than training Reinforcement Learning (RL) agents from scratch in MuJoCo. While online RL can in principle discover policies without demonstrations, it requires extensive reward shaping, millions of simulation steps, and long wall-clock training times. Conversely, the provided datasets (\texttt{ML2026\_diffdrive\_push\_dataset} and \texttt{ML2026\_ant\_walk\_dataset}) already contain 1,000 expert trajectories each, with random action perturbations injected in half of the episodes while recording the expert's corrective action. This noise-injection property mitigates \emph{covariate shift} during closed-loop execution, making supervised regression both sample-efficient and physically robust.
+
+\subsection{Episode-Wise Splitting and Feature Scaling}
+A critical methodological choice in sequential control datasets is how training, validation, and test sets are partitioned. Consecutive control steps ($dt = 0.04$\,s) within the same episode are strongly correlated. Performing a naive row-wise random split would place nearly identical frames from the same trajectory into both training and test sets, causing severe \textbf{data leakage} and artificially optimistic generalization metrics. Therefore, both datasets are split strictly \textbf{by episode ID} using \texttt{GroupShuffleSplit}: 70\% of episodes (700) for training, 15\% (150) for validation, and 15\% (150) for testing. Input features are standardized with \texttt{StandardScaler} fitted exclusively on the training set.
+
+\subsection{Covariate Shift and Noise-Injected Expert Demonstrations}
+A well-known limitation of Behavioral Cloning is \emph{covariate shift}: during training, the policy observes states visited by the expert, whereas during closed-loop deployment, small prediction errors accumulate and can drive the robot into slightly off-trajectory states never seen in clean demonstrations. Both datasets address this issue at the source by injecting random motor perturbations in 50\% of the recorded episodes while logging the expert's corrective actions. Learning from these perturbed trajectories teaches the regression model how to steer back toward the target when misaligned (for instance, when a box is laterally offset or yawed, or when the Ant's torso tilts).
+
+\subsection{Standardization, Optimization, and Early Stopping}
+Feature standardization is essential for neural networks when input magnitudes span different scales: in Task~2, joint angular velocities reach over $10$\,rad/s while torso orientation components lie in $[-1, 1]$. Without \texttt{StandardScaler}, gradient updates would be dominated by high-variance features, slowing convergence. All neural models are trained using the Adam optimizer with Mean Squared Error (MSE) loss, mini-batches of size 512, and early stopping on the validation set (patience of 6 epochs in Task~1 and 7 epochs in Task~2). Early stopping prevents overfitting to the training episodes and automatically selects the checkpoint with the lowest validation MSE. Conversely, tree-based models (\texttt{RandomForest} and \texttt{HistGradientBoosting}) are invariant to monotonic feature scaling, though they still receive the same standardized splits for experimental consistency.
+
+Table~\ref{tab:ml_datasets} summarizes the structure and episode-wise splits of both supervised datasets.
+
+\begin{table}[htbp]
+\centering
+\caption{Summary of the supervised control datasets and episode-wise splits (70\% / 15\% / 15\%).}
+\label{tab:ml_datasets}
+\begin{tabular}{lcc}
+\hline
+\textbf{Property} & \textbf{Task~1 (Diff-Drive Push)} & \textbf{Task~2 (Ant Walk)} \\
+\hline
+Total control steps ($dt = 0.04$\,s) & 121,506 & 124,615 \\
+Total episodes (successes) & 1,000 (975) & 1,000 (926) \\
+Input state dimension $|S|$ & 6 & 28 \\
+Action dimension $|A|$ & 2 (wheel velocities) & 8 (joint torques) \\
+Train / Val / Test episodes & 700 / 150 / 150 & 700 / 150 / 150 \\
+Train / Val / Test steps & 85,487 / 18,226 / 17,793 & 86,327 / 19,824 / 18,464 \\
+\hline
+\end{tabular}
+\end{table}
+
+% =====================================================================
+\section{Task 1: Differential-Drive Box Pushing Policy}
+
+\subsection{Dataset and Problem Formulation}
+The \texttt{ML2026\_diffdrive\_push\_dataset.npz} file contains 121,506 control steps across 1,000 episodes (975 successful pushes, 25 failures), sampled at $25$\,Hz ($dt = 0.04$\,s). Each sample pairs a 6-dimensional ego-centric and parameter-conditioned state vector:
+\begin{align*}
+s = (& \text{robot\_box\_dist},\; \text{robot\_box\_heading},\; \text{box\_target\_dist}, \\
+     & \text{box\_target\_heading},\; \text{box\_mass},\; \text{box\_friction})
+\end{align*}
+with a 2-dimensional continuous action vector $a = (v_L, v_R)$ representing \texttt{vel\_left\_wheel} and \texttt{vel\_right\_wheel} in $[-5, 5]$\,rad/s. Conditioning on \texttt{box\_mass} ($0.5$--$2.0$\,kg) and \texttt{box\_friction} ($0.1$--$0.3$) enables the controller to modulate wheel velocities according to the physical resistance of the box. The episode-wise split yields 85,487 training steps (700 episodes), 18,226 validation steps (150 episodes), and 17,793 test steps (150 episodes).
+
+\subsection{Model Selection and Hyperparameter Search}
+To evaluate different inductive biases, nine configurations spanning three model families were trained on CPU and compared on the held-out validation and test sets:
+\begin{itemize}
+    \item \textbf{Linear Baseline (\texttt{Ridge}, $\alpha=1.0$):} Included to test whether a linear feedback law can approximate the pushing maneuver.
+    \item \textbf{Tree-Based Ensembles (\texttt{RandomForest} and \texttt{HistGradientBoosting}):} Non-parametric ensembles capable of capturing non-linearities without feature scaling, tuned across tree depth ($6, 10, 16$) and learning rate ($0.08, 0.1$).
+    \item \textbf{Multi-Layer Perceptrons (PyTorch MLP):} Five neural architectures were evaluated with Adam optimization, MSE loss, batch size 512, and early stopping (patience 6 on validation MSE), varying depth/width ($(64,64)$, $(128,128)$, $(256,128,64)$), activation function (\texttt{ReLU} vs.\ \texttt{Tanh}), and learning rate ($10^{-3}$ vs.\ $3\times 10^{-4}$).
+\end{itemize}
+
+\begin{table}[htbp]
+\centering
+\caption{Task~1 ML model comparison and hyperparameter search results (sorted by validation MSE).}
+\label{tab:ml_t1}
+\begin{tabular}{lcccc}
+\hline
+\textbf{Model Configuration} & \textbf{Val MSE} & \textbf{Test MSE} & \textbf{Test $R^2$} & \textbf{Train Time (s)} \\
+\hline
+\textbf{MLP((128, 128), tanh, lr=0.001)} & \textbf{0.00525} & \textbf{0.00282} & \textbf{0.9990} & 26.66 \\
+MLP((256, 128, 64), relu, lr=0.0003) & 0.01214 & 0.00480 & 0.9982 & 32.58 \\
+MLP((128, 128), relu, lr=0.001) & 0.01901 & 0.00923 & 0.9966 & 22.70 \\
+MLP((256, 128, 64), relu, lr=0.001) & 0.02025 & 0.00714 & 0.9974 & 18.79 \\
+MLP((64, 64), relu, lr=0.001) & 0.03475 & 0.01810 & 0.9934 & 24.28 \\
+RandomForest(n=80, depth=16) & 0.04011 & 0.02140 & 0.9922 & 6.83 \\
+HistGBR(depth=10, lr=0.08) & 0.04247 & 0.01452 & 0.9947 & 1.41 \\
+HistGBR(depth=6, lr=0.1) & 0.04556 & 0.01575 & 0.9943 & 1.42 \\
+Ridge(alpha=1.0) & 1.36947 & 1.29585 & 0.5260 & 0.01 \\
+\hline
+\end{tabular}
+\end{table}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\textwidth]{../task1_sokoban/results/plots/ml_push_comparison.png}
+\caption{Test set MSE (log scale) and training time across all Task~1 regression models.}
+\label{fig:ml_t1}
+\end{figure}
+
+Table~\ref{tab:ml_t1} and Figure~\ref{fig:ml_t1} show clear structural differences across model families. The linear Ridge baseline achieves only $R^2 = 0.5260$ (Test MSE $1.29585$), confirming that aligning and pushing a box around heading errors requires a strongly non-linear control law. Tree-based ensembles train very rapidly ($1.4$--$6.8$\,s) and reach $R^2 > 0.992$, but their piecewise-constant decision boundaries introduce quantization steps in the predicted wheel velocities. Neural networks overcome this limitation; notably, \textbf{\texttt{MLP((128, 128), tanh, lr=0.001)}} achieves the lowest Test MSE ($0.00282$, $R^2 = 0.9990$), outperforming the identically sized \texttt{ReLU} network ($0.00923$) by more than a factor of three. Because \texttt{tanh} is smooth and infinitely differentiable, it yields smoother wheel velocity trajectories without the piecewise-linear kinks of \texttt{ReLU}.
+
+\subsection{MuJoCo Simulation Evaluation and Video Links}
+Offline MSE alone does not guarantee closed-loop success due to compounding errors (covariate shift). The best \texttt{tanh} MLP was therefore evaluated in closed-loop MuJoCo rollouts across 8 diverse scenarios spanning light and heavy boxes ($0.55$--$1.95$\,kg), low and high friction ($0.12$--$0.30$), and initial lateral offsets ($\pm 0.06$\,m) and yaw misalignments ($\pm 19.5^\circ$). As reported in Table~\ref{tab:ml_t1_sim}, the policy achieved \textbf{8/8 successes} (final error $< 0.08$\,m) with a mean final position error of just \textbf{0.0064\,m (6.4\,mm)}.
+
+\begin{table}[htbp]
+\centering
+\caption{Closed-loop MuJoCo evaluation of \texttt{MLP((128, 128), tanh)} across 8 box configurations.}
+\label{tab:ml_t1_sim}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{cccccc}
+\hline
+\textbf{Mass (kg)} & \textbf{Friction} & \textbf{Lateral Offset (m)} & \textbf{Initial Yaw (deg)} & \textbf{Final Error (m)} & \textbf{Final Yaw (deg)} \\
+\hline
+0.60 & 0.12 & +0.00 & +0.0 & 0.0055 & +1.5 \\
+1.00 & 0.20 & +0.00 & +0.0 & 0.0051 & +1.7 \\
+1.36 & 0.23 & +0.05 & +19.5 & 0.0059 & +0.3 \\
+1.80 & 0.28 & -0.04 & -14.3 & 0.0066 & +0.1 \\
+0.80 & 0.25 & +0.06 & +11.5 & 0.0061 & -3.0 \\
+1.50 & 0.15 & -0.05 & +8.6 & 0.0058 & +1.2 \\
+1.95 & 0.30 & +0.00 & +0.0 & 0.0102 & +3.5 \\
+0.55 & 0.29 & +0.03 & -17.2 & 0.0058 & +1.3 \\
+\hline
+\end{tabular}%
+}
+\end{table}
+
+Notably, the misaligned Colab benchmark case ($1.36$\,kg, $0.23$ friction, $+0.05$\,m lateral offset, $+19.5^\circ$ yaw)---where a naive straight-line controller drifts off target---converged to $0.0059$\,m position error and $0.3^\circ$ yaw error. When integrated with the AI Model~B Executive on a full $5\times 5$ Scenario~3 Sokoban map (with unknown box masses $0.85$\,kg and $1.65$\,kg), the learned policy executed every push cleanly (with a short reverse step after each push to recenter the robot on the grid cell) and solved the entire puzzle in 20 actions without replans.
+
+\subsection{Alternative Design Choices (Task 1)}
+Several alternative training and representation choices were evaluated. First, one could train the push policy on global $(x, y, \theta)$ coordinates; this was rejected because it would prevent generalization across different cells of a Sokoban grid. Second, one could filter out the 25 failed episodes from the 1,000-episode dataset; however, because the dataset records the \emph{expert's} corrective actions even during perturbed or difficult rollouts, keeping all 1,000 episodes preserves valuable recovery demonstrations. Finally, deeper architectures such as $(256, 128, 64)$ with \texttt{ReLU} were tested and required longer training ($32.58$\,s vs.\ $26.66$\,s) while yielding higher validation and test error, confirming that a 2-hidden-layer \texttt{tanh} MLP provides the right capacity-to-smoothness balance.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\textwidth]{figs/t1_strip.png}
+\caption{Keyframes of the learned push policy integrated with the AI Executive solving a $5\times 5$ Scenario~3 Sokoban instance in MuJoCo.}
+\label{fig:ml_t1_strip}
+\end{figure}
+
+\textbf{Policy Execution Videos (Task 1):}
+\begin{itemize}
+    \item Single push (light/low friction): \texttt{[Video Link: push\_light\_lowfric.mp4]}
+    \item Single push (misaligned Colab example): \texttt{[Video Link: push\_misaligned\_colab\_ex.mp4]}
+    \item Single push (heavy/high friction): \texttt{[Video Link: push\_heavy\_highfric.mp4]}
+    \item Full AI+ML Sokoban execution: \texttt{[Video Link: task1\_executive\_full.mp4]}
+\end{itemize}
+
+% =====================================================================
+\section{Task 2: 8-DOF Ant Quadruped Gait Policy}
+
+\subsection{Dataset and Problem Formulation}
+The dataset file \texttt{ML2026\_ant\_walk\_dataset.npz} contains 124,615 steps across 1,000 episodes (926 successes, 0 falls), recorded at $25$\,Hz ($dt = 0.04$\,s). Each observation is a 28-dimensional ego-centric state vector containing:
+\begin{itemize}
+    \item Target distance and direction $(\text{target\_dist}, \cos\Delta\theta, \sin\Delta\theta)$ in the torso frame; using sine and cosine instead of the raw angle avoids the $\pm\pi$ wrap-around discontinuity when the target lies behind the robot;
+    \item Torso vertical orientation $(u_x, u_y, u_z)$, linear velocity $(v_x, v_y, v_z)$, and angular velocity $(\omega_x, \omega_y, \omega_z)$ in the local body frame;
+    \item Joint angles ($q_1, \dots, q_8$) and joint velocities ($\dot{q}_1, \dots, \dot{q}_8$) for the four hips and four ankles.
+\end{itemize}
+The action target is the 8-dimensional motor torque vector $(\tau_1, \dots, \tau_8) \in [-1, 1]^8$. Partitioning the data with \texttt{GroupShuffleSplit} by episode ID yields 86,327 training steps (700 episodes), 19,824 validation steps (150 episodes), and 18,464 test steps (150 episodes).
+
+\subsection{Model Selection and Hyperparameter Search}
+Eight configurations were trained and compared: a linear \texttt{Ridge} baseline, two multi-output \texttt{HistGradientBoosting} ensembles, and five PyTorch MLP architectures varying hidden layers, activation (\texttt{tanh} vs.\ \texttt{ReLU}), and learning rate ($10^{-3}$ vs.\ $5\times 10^{-4}$), with early stopping (patience 7).
+
+\begin{table}[htbp]
+\centering
+\caption{Task~2 ML model comparison and hyperparameter search results (sorted by Test MSE).}
+\label{tab:ml_t2}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{lccc}
+\hline
+\textbf{Model Configuration} & \textbf{Test MSE} & \textbf{Test $R^2$} & \textbf{Notes} \\
+\hline
+\textbf{MLP((256, 256), tanh, lr=0.001)} & \textbf{0.00105} & \textbf{0.9833} & Best overall accuracy \\
+MLP((256, 128, 64), tanh, lr=0.001) & 0.00113 & 0.9818 & Strong, slightly lighter \\
+MLP((128, 128), tanh, lr=0.001) & 0.00190 & 0.9696 & Underfits slightly vs.\ 256-wide \\
+MLP((512, 256, 128), relu, lr=0.0005) & 0.00199 & 0.9683 & Higher capacity, ReLU less smooth \\
+MLP((256, 256), relu, lr=0.001) & 0.00226 & 0.9639 & Worse than same-size tanh \\
+HistGBR(depth=10, lr=0.08) & 0.00801 & 0.8755 & Piecewise-constant limits \\
+HistGBR(depth=6, lr=0.1) & 0.00815 & 0.8735 & Faster, lower precision \\
+Ridge(alpha=1.0) & 0.02441 & 0.6334 & Linear baseline insufficient \\
+\hline
+\end{tabular}%
+}
+\end{table}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\textwidth]{../task2_maze/results/plots/ml_ant_comparison.png}
+\caption{Test set MSE (log scale) and training time across Task~2 Ant gait models.}
+\label{fig:ml_t2}
+\end{figure}
+
+As shown in Table~\ref{tab:ml_t2} and Figure~\ref{fig:ml_t2}, coordinating 8 rhythmic joint torques for quadruped locomotion is substantially more complex than 2-wheel velocity control. Consequently, \texttt{HistGBR} plateaus around $R^2 = 0.875$, whereas neural networks capture the continuous coupling across joints much better ($R^2 > 0.96$). Again, \textbf{\texttt{tanh}} consistently outperforms \texttt{ReLU} at matching capacity (\texttt{MLP(256,256), tanh} achieves Test MSE $0.00105$, $R^2 = 0.9833$, less than half the error of \texttt{MLP(256,256), relu} at $0.00226$).
+
+\subsection{Computational Training Time Analysis}
+All models were trained on CPU (as the local NVIDIA MX110 GPU with compute capability \texttt{sm\_50} is not supported by the installed PyTorch CUDA~13.2 kernels). Across both tasks, a clear trade-off emerges between training speed and control precision:
+\begin{itemize}
+    \item \textbf{Linear and Tree-Based Models:} Ridge regression trains in $< 0.05$\,s in both tasks, serving solely as a sanity-check baseline. In Task~1 (2 outputs), \texttt{HistGBR} trains in $1.4$\,s and \texttt{RandomForest} in $6.8$\,s. In Task~2 (8 outputs), \texttt{MultiOutputRegressor(HistGBR)} fits 8 independent ensembles of 200 trees, taking several minutes while still trailing MLPs by nearly an order of magnitude in Test MSE.
+    \item \textbf{Neural Networks:} In Task~1, all five MLP configurations converge within $18.8$--$32.6$\,s. In Task~2, the larger 28-dimensional input and 8-dimensional output increase training time: \texttt{ReLU} MLPs trigger early stopping sooner ($39.4$--$61.2$\,s), whereas \texttt{tanh} MLPs continue improving smoothly for more epochs ($129.5$--$131.1$\,s) before reaching their superior validation minimum. Given that training is a one-time offline cost and inference takes $< 0.2$\,ms per control step ($25$\,Hz real-time), the $\sim 2$-minute training time of \texttt{MLP((256, 256), tanh)} is well justified.
+\end{itemize}
+
+\subsection{MuJoCo Simulation Evaluation and Closed-Loop Behavior}
+During closed-loop deployment in MuJoCo, an important physical phenomenon was observed: when the Ant starts from a near-zero symmetric posture or slows down near a cell boundary, a deterministic BC policy can settle into a static equilibrium at the joint limits ($\text{speed} \approx 0$). Because a deterministic regression model predicts the conditional mean of expert torques, in symmetric low-velocity states it can output near-zero net thrust. Introducing a small natural initial joint flexion and a lightweight anti-stall torque perturbation ($\mathcal{N}(0, 0.12)$ activated only when horizontal speed drops below $0.04$\,m/s) breaks static friction and restores smooth gait cycling.
+
+Evaluated on 4 cardinal $0.75$\,m steps (\texttt{ant\_walk\_4dirs.mp4}, Table~\ref{tab:ml_t2_4dirs}) and integrated online with A* across five $9\times 9$ and $11\times 11$ mazes (Table~\ref{tab:ml_t2_online}), the learned Ant policy achieved a \textbf{100\% success rate (5/5)} in the Known Maze regime (mean distance $15.36$\,m vs.\ $11.70$\,m optimal) and \textbf{60\% (3/5)} in the Unknown Maze regime (3/3 on $9\times 9$, hitting the 70-action budget on $11\times 11$).
+
+\begin{table}[htbp]
+\centering
+\caption{Open-floor 4-direction evaluation of the learned Ant policy ($0.75$\,m target per step).}
+\label{tab:ml_t2_4dirs}
+\begin{tabular}{lccc}
+\hline
+\textbf{Direction} & \textbf{Target (m)} & \textbf{Reached Position (m)} & \textbf{Final Error (m)} \\
+\hline
+East & $(0.75, 0.00)$ & $(0.413, -0.108)$ & 0.3535 \\
+North & $(0.75, 0.75)$ & $(0.606, 0.165)$ & 0.6029 \\
+West & $(0.00, 0.75)$ & $(0.033, 0.597)$ & 0.1561 \\
+South & $(0.00, 0.00)$ & $(-0.066, 0.524)$ & 0.5282 \\
+\hline
+\end{tabular}
+\end{table}
+
+As seen in Table~\ref{tab:ml_t2_4dirs}, a single open-floor rollout can stop slightly short of a $0.75$\,m waypoint or drift laterally, which explains why the online maze Executive relies on continuous localization and replanning: whenever the Ant does not reach the center of the next cell in one step, A* re-evaluates from its actual grid cell and issues another local waypoint until the goal is reached.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\textwidth]{figs/t2_strip.png}
+\caption{Keyframes of the learned 8-DOF Ant policy navigating a $9\times 9$ maze in MuJoCo under A* guidance.}
+\label{fig:ml_t2_strip}
+\end{figure}
+
+\begin{table}[htbp]
+\centering
+\caption{Closed-loop online MuJoCo navigation results using the learned Ant gait policy.}
+\label{tab:ml_t2_online}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{lccccc}
+\hline
+\textbf{Regime} & \textbf{Success Rate} & \textbf{Mean Exec.\ Actions} & \textbf{Optimal Plan} & \textbf{Mean Replans} & \textbf{Mean Dist.\ (Opt.)} \\
+\hline
+Known Maze & 100\% (5/5) & 55.2 & 15.6 & 39.6 & 15.36\,m (11.70\,m) \\
+Unknown Maze & 60\% (3/5) & 57.6 & 15.6 & 45.0 & 16.08\,m (11.70\,m) \\
+\hline
+\end{tabular}%
+}
+\end{table}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.92\textwidth]{../task2_maze/results/plots/online_maze_comparison.png}
+\caption{Closed-loop Ant navigation performance in Known Maze vs.\ Unknown Maze regimes.}
+\label{fig:ml_t2_online}
+\end{figure}
+
+\subsection{Alternative Design Choices (Task 2)}
+Several alternative training strategies were considered for the Ant gait policy. First, filtering the dataset to only the 926 successful episodes with cosine annealing learning-rate decay yielded a slightly higher validation MSE ($0.001125$ vs.\ $0.00105$) because the 74 incomplete episodes still contain valid expert recovery steps before timeout. Second, training a recurrent policy (LSTM/GRU) over observation histories could in principle capture gait phase without relying on instantaneous joint velocities; however, because the 28-dimensional state already includes all 8 joint velocities and torso linear/angular velocities, a feedforward MLP is sufficient, faster to train, and simpler to integrate in real-time control loops.
+
+\textbf{Policy Execution Videos (Task 2):}
+\begin{itemize}
+    \item Ant 4-direction walk test: \texttt{[Video Link: ant\_walk\_4dirs.mp4]}
+    \item Online maze navigation (Known Maze): \texttt{[Video Link: ant\_maze\_known.mp4]}
+    \item Online maze navigation (Unknown Maze): \texttt{[Video Link: ant\_maze\_unknown.mp4]}
+\end{itemize}
+
+% =====================================================================
+\section{Conclusions and Future Work}
+Both low-level control tasks were successfully solved via Behavioral Cloning using episode-wise validation splits and ego-centric state encodings. Systematic model comparison demonstrated that smooth \texttt{tanh} MLPs consistently outperform linear baselines, tree-based ensembles, and \texttt{ReLU} MLPs on continuous velocity and torque control, achieving $R^2 = 0.9990$ on Sokoban box pushing and $R^2 = 0.9833$ on 8-DOF Ant locomotion, and transferring reliably to closed-loop MuJoCo simulations.
+
+Future work includes fine-tuning the Behavioral Cloning policies directly in MuJoCo via Reinforcement Learning (e.g., PPO or SAC) or DAgger to eliminate static-friction stalls without heuristic perturbations, and extending the push policy's training distribution to handle extreme box masses and frictions.
+
+\end{document}

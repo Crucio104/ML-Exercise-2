@@ -1,0 +1,26 @@
+[project]
+name = "ml-homework-2"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+authors = [
+    { name = "Crucio104", email = "alessio.curcio04@gmail.com" }
+]
+requires-python = ">=3.13"
+dependencies = [
+    "matplotlib>=3.11.2",
+    "mujoco>=4.2.0",
+    "numpy>=2.5.5",
+    "pandas>=3.1.2",
+    "scikit-learn>=1.10.0",
+    "torch>=2.15.0",
+    "unified-planning>=1.3.0",
+    "up-fast-downward>=1.0.0",
+]
+
+[project.scripts]
+ml-homework-2 = "ml_homework_2:main"
+
+[build-system]
+requires = ["uv_build>=0.12.5,<0.13.0"]
+build-backend = "uv_build"

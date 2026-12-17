@@ -1,0 +1,11 @@
+mode,maze_size,success,optimal_plan_len,first_plan_len,executed_actions,replans,dist_travelled_m,optimal_dist_m,seed
+known,9x9,True,16,16,58,42,15.688,12.0,1
+unknown,9x9,True,16,12,58,46,15.688,12.0,1
+known,9x9,True,16,16,55,39,15.974,12.0,2
+unknown,9x9,True,16,12,55,41,15.974,12.0,2
+known,9x9,True,12,12,35,23,11.099,9.0,3
+unknown,9x9,True,12,12,35,25,11.099,9.0,3
+known,11x11,True,16,16,66,50,16.545,12.0,1
+unknown,11x11,False,16,16,70,59,18.68,12.0,1
+known,11x11,True,18,18,62,44,17.503,13.5,2
+unknown,11x11,False,18,16,70,54,18.956,13.5,2
